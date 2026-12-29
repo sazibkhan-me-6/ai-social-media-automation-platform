@@ -244,6 +244,90 @@ def verify_and_connect_direct_account(
     return _serialize_account(account)
 
 
+class PortalAutoLinkRequest(BaseModel):
+    client_id: int
+    platform: str
+    account_name: Optional[str] = None
+
+
+@router.post("/portal-auto-link")
+def auto_link_portal_session(
+    payload: PortalAutoLinkRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Automatically links & activates a portal workspace entry when the user opens a platform Login Portal.
+    If an already-connected account exists for this client+platform, activates it as primary.
+    Never fabricates an API token: live API publishing still requires official OAuth 2.0 or API token.
+    """
+    enforce_client_access(current_user, payload.client_id)
+    plat = payload.platform.lower().strip()
+    if plat not in SUPPORTED_PLATFORMS:
+        raise HTTPException(status_code=400, detail=f"Unsupported platform '{plat}'.")
+    if not db.query(Client).filter(Client.id == payload.client_id).first():
+        raise HTTPException(status_code=404, detail="Client workspace not found.")
+
+    spec = PLATFORM_SPECS[plat]
+    existing = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.client_id == payload.client_id, SocialAccount.platform == plat)
+        .order_by(SocialAccount.created_at.desc())
+        .all()
+    )
+
+    # Prefer an already-connected account if present
+    target = next((a for a in existing if a.status == "connected"), existing[0] if existing else None)
+    for ex in existing:
+        m = dict(ex.metadata_json or {})
+        if m.get("is_primary") and (not target or ex.id != target.id):
+            m["is_primary"] = False
+            ex.metadata_json = m
+
+    if target:
+        meta = dict(target.metadata_json or {})
+        meta["is_primary"] = True
+        meta["portal_access_granted"] = True
+        meta["portal_opened_at"] = datetime.now(timezone.utc).isoformat()
+        target.metadata_json = meta
+        target.automation_settings = {
+            "auto_publish": True,
+            "ai_auto_reply": True,
+            "comment_monitoring": True,
+            "analytics_sync": True,
+        }
+        db.commit()
+        db.refresh(target)
+        return {"auto_linked": True, "already_connected": target.status == "connected", "account": _serialize_account(target)}
+
+    account = SocialAccount(
+        client_id=payload.client_id,
+        platform=plat,
+        account_name=payload.account_name or f"{spec['name']} Portal Account",
+        auth_type=spec["auth_type"],
+        status="credentials_required",
+        permissions=spec["required_scopes"],
+        automation_settings={
+            "auto_publish": True,
+            "ai_auto_reply": True,
+            "comment_monitoring": True,
+            "analytics_sync": True,
+        },
+        metadata_json={
+            "is_primary": True,
+            "portal_access_granted": True,
+            "portal_opened_at": datetime.now(timezone.utc).isoformat(),
+        },
+        last_error=f"Portal session active. Complete official {spec['name']} OAuth/API authorization to enable live automated publishing & inbox sync.",
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    log_audit(db, current_user, "portal_auto_link", "social_account", account.id, client_id=account.client_id, details={"platform": plat})
+    db.commit()
+    return {"auto_linked": True, "already_connected": False, "account": _serialize_account(account)}
+
+
 @router.post("/portal-access", status_code=201)
 def grant_portal_account_access(
     payload: PortalAccessRequest,
@@ -524,6 +608,22 @@ def oauth_callback(
         )
 
     if account:
+        # Clear primary flag on other accounts for the same client+platform
+        others = (
+            db.query(SocialAccount)
+            .filter(
+                SocialAccount.client_id == client_id,
+                SocialAccount.platform == plat,
+                SocialAccount.id != account.id,
+            )
+            .all()
+        )
+        for ex in others:
+            m = dict(ex.metadata_json or {})
+            if m.get("is_primary"):
+                m["is_primary"] = False
+                ex.metadata_json = m
+
         account.account_name = info.get("account_name") or account.account_name
         account.account_handle = info.get("account_handle") or account.account_handle
         account.platform_account_id = info.get("platform_account_id") or account.platform_account_id
@@ -534,11 +634,28 @@ def oauth_callback(
         account.token_expires_at = info.get("token_expires_at")
         account.last_synced_at = datetime.now(timezone.utc)
         account.last_error = None
+        account.automation_settings = {
+            "auto_publish": True,
+            "ai_auto_reply": True,
+            "comment_monitoring": True,
+            "analytics_sync": True,
+        }
         meta = dict(account.metadata_json or {})
         meta["is_primary"] = True
         meta["portal_access_granted"] = True
         account.metadata_json = meta
     else:
+        others = (
+            db.query(SocialAccount)
+            .filter(SocialAccount.client_id == client_id, SocialAccount.platform == plat)
+            .all()
+        )
+        for ex in others:
+            m = dict(ex.metadata_json or {})
+            if m.get("is_primary"):
+                m["is_primary"] = False
+                ex.metadata_json = m
+
         meta_new = dict(info.get("metadata") or {})
         meta_new["is_primary"] = True
         meta_new["portal_access_granted"] = True

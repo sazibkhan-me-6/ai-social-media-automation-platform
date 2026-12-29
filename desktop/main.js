@@ -226,6 +226,22 @@ ipcMain.handle("open-platform-portal", async (_event, { platform, url, workspace
     ])
   );
 
+  portalWin.webContents.on("did-navigate", (_navEvent, navUrl) => {
+    const lower = String(navUrl || "").toLowerCase();
+    const isLoginPage =
+      lower.includes("/login") ||
+      lower.includes("servicelogin") ||
+      lower.includes("/flow/login") ||
+      lower.includes("/accounts/login");
+    if (!isLoginPage && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("portal-login-detected", {
+        platform,
+        workspaceId: workspaceId || "default",
+        url: navUrl,
+      });
+    }
+  });
+
   portalWin.on("closed", () => {
     portalWindows.delete(key);
   });
