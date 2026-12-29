@@ -50,6 +50,33 @@ class DirectVerifyConnectRequest(BaseModel):
     account_name: Optional[str] = None
 
 
+class PortalAccessRequest(BaseModel):
+    client_id: int
+    platform: str
+    account_name: str
+    account_handle: Optional[str] = None
+    platform_account_id: Optional[str] = None
+    access_token: Optional[str] = None
+    phone_number_id: Optional[str] = None
+    permissions: List[str] = []
+    auto_publish: bool = True
+    ai_auto_reply: bool = True
+    comment_monitoring: bool = True
+    analytics_sync: bool = True
+    set_as_primary: bool = True
+
+
+class GrantAccessUpdate(BaseModel):
+    access_token: Optional[str] = None
+    platform_account_id: Optional[str] = None
+    permissions: Optional[List[str]] = None
+    auto_publish: bool = True
+    ai_auto_reply: bool = True
+    comment_monitoring: bool = True
+    analytics_sync: bool = True
+    set_as_primary: bool = True
+
+
 class SocialAccountUpdate(BaseModel):
     account_name: Optional[str] = None
     account_handle: Optional[str] = None
@@ -90,6 +117,8 @@ def _serialize_account(a: SocialAccount) -> Dict[str, Any]:
         "permissions": a.permissions or [],
         "automation_settings": a.automation_settings or {},
         "metadata_json": a.metadata_json or {},
+        "is_primary": bool((a.metadata_json or {}).get("is_primary", False)),
+        "portal_access_granted": bool((a.metadata_json or {}).get("portal_access_granted", False)),
         "last_synced_at": a.last_synced_at.isoformat() if a.last_synced_at else None,
         "last_error": a.last_error,
         "created_at": a.created_at.isoformat(),
@@ -212,6 +241,152 @@ def verify_and_connect_direct_account(
     db.refresh(account)
     log_audit(db, current_user, "verify_connect_social_account", "social_account", account.id, client_id=account.client_id, details={"platform": platform})
     db.commit()
+    return _serialize_account(account)
+
+
+@router.post("/portal-access", status_code=201)
+def grant_portal_account_access(
+    payload: PortalAccessRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Grants software access to a platform account from the Social Login Portal,
+    configures full module permissions (publishing, inbox, comments, analytics),
+    and optionally marks it as the primary active account for the client workspace.
+    """
+    enforce_client_access(current_user, payload.client_id)
+    platform = payload.platform.lower().strip()
+    if platform not in SUPPORTED_PLATFORMS:
+        raise HTTPException(status_code=400, detail=f"Unsupported platform '{platform}'.")
+    if not db.query(Client).filter(Client.id == payload.client_id).first():
+        raise HTTPException(status_code=404, detail="Client workspace not found.")
+
+    spec = PLATFORM_SPECS[platform]
+    token_clean = (payload.access_token or "").strip()
+    verified_info: Dict[str, Any] = {}
+
+    if token_clean and platform in ("telegram", "whatsapp"):
+        verify_res = verify_direct_platform_token(
+            platform=platform,
+            access_token=token_clean,
+            platform_account_id=payload.platform_account_id,
+            phone_number_id=payload.phone_number_id,
+        )
+        if not verify_res.success:
+            raise HTTPException(status_code=400, detail=verify_res.error_message)
+        verified_info = verify_res.data
+
+    if payload.set_as_primary:
+        existing_same = (
+            db.query(SocialAccount)
+            .filter(SocialAccount.client_id == payload.client_id, SocialAccount.platform == platform)
+            .all()
+        )
+        for ex in existing_same:
+            meta = dict(ex.metadata_json or {})
+            if meta.get("is_primary"):
+                meta["is_primary"] = False
+                ex.metadata_json = meta
+
+    has_token = bool(token_clean)
+    meta_out = dict(verified_info.get("metadata") or {})
+    if payload.phone_number_id:
+        meta_out["phone_number_id"] = payload.phone_number_id
+    meta_out["is_primary"] = payload.set_as_primary
+    meta_out["portal_access_granted"] = True
+    meta_out["portal_access_granted_at"] = datetime.now(timezone.utc).isoformat()
+
+    account = SocialAccount(
+        client_id=payload.client_id,
+        platform=platform,
+        account_name=payload.account_name.strip() or verified_info.get("account_name") or spec["name"],
+        account_handle=payload.account_handle or verified_info.get("account_handle"),
+        platform_account_id=payload.platform_account_id or verified_info.get("platform_account_id"),
+        auth_type=spec["auth_type"],
+        status="connected" if has_token else "credentials_required",
+        encrypted_access_token=encrypt_secret(token_clean) if has_token else None,
+        permissions=payload.permissions or spec["required_scopes"],
+        automation_settings={
+            "auto_publish": payload.auto_publish,
+            "ai_auto_reply": payload.ai_auto_reply,
+            "comment_monitoring": payload.comment_monitoring,
+            "analytics_sync": payload.analytics_sync,
+        },
+        metadata_json=meta_out,
+        last_synced_at=datetime.now(timezone.utc) if has_token else None,
+        last_error=None if has_token else f"Portal account linked as primary workspace account. Authorize via OAuth 2.0 or add an official {spec['name']} API token to enable live automated publishing.",
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    log_audit(
+        db,
+        current_user,
+        "grant_portal_account_access",
+        "social_account",
+        account.id,
+        client_id=account.client_id,
+        details={"platform": platform, "has_token": has_token, "is_primary": payload.set_as_primary},
+    )
+    db.commit()
+    return _serialize_account(account)
+
+
+@router.post("/{account_id}/grant-access")
+def update_account_access(
+    account_id: int,
+    payload: GrantAccessUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Updates software access permissions and sets an existing account as the active primary account."""
+    account = db.query(SocialAccount).filter(SocialAccount.id == account_id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="Social account not found.")
+    enforce_client_access(current_user, account.client_id)
+
+    if payload.set_as_primary:
+        others = (
+            db.query(SocialAccount)
+            .filter(
+                SocialAccount.client_id == account.client_id,
+                SocialAccount.platform == account.platform,
+                SocialAccount.id != account.id,
+            )
+            .all()
+        )
+        for ex in others:
+            m = dict(ex.metadata_json or {})
+            if m.get("is_primary"):
+                m["is_primary"] = False
+                ex.metadata_json = m
+
+    if payload.access_token and payload.access_token.strip():
+        account.encrypted_access_token = encrypt_secret(payload.access_token.strip())
+        account.status = "connected"
+        account.last_synced_at = datetime.now(timezone.utc)
+        account.last_error = None
+    if payload.platform_account_id is not None:
+        account.platform_account_id = payload.platform_account_id
+    if payload.permissions is not None:
+        account.permissions = payload.permissions
+
+    account.automation_settings = {
+        "auto_publish": payload.auto_publish,
+        "ai_auto_reply": payload.ai_auto_reply,
+        "comment_monitoring": payload.comment_monitoring,
+        "analytics_sync": payload.analytics_sync,
+    }
+    meta = dict(account.metadata_json or {})
+    meta["is_primary"] = payload.set_as_primary
+    meta["portal_access_granted"] = True
+    meta["portal_access_granted_at"] = datetime.now(timezone.utc).isoformat()
+    account.metadata_json = meta
+
+    log_audit(db, current_user, "update_account_access", "social_account", account.id, client_id=account.client_id)
+    db.commit()
+    db.refresh(account)
     return _serialize_account(account)
 
 
@@ -359,7 +534,14 @@ def oauth_callback(
         account.token_expires_at = info.get("token_expires_at")
         account.last_synced_at = datetime.now(timezone.utc)
         account.last_error = None
+        meta = dict(account.metadata_json or {})
+        meta["is_primary"] = True
+        meta["portal_access_granted"] = True
+        account.metadata_json = meta
     else:
+        meta_new = dict(info.get("metadata") or {})
+        meta_new["is_primary"] = True
+        meta_new["portal_access_granted"] = True
         account = SocialAccount(
             client_id=client_id,
             platform=plat,
@@ -372,8 +554,8 @@ def oauth_callback(
             encrypted_refresh_token=encrypt_secret(info["refresh_token"]) if info.get("refresh_token") else None,
             token_expires_at=info.get("token_expires_at"),
             permissions=spec["required_scopes"],
-            automation_settings={"auto_publish": True, "ai_auto_reply": False, "comment_monitoring": False},
-            metadata_json=info.get("metadata", {}),
+            automation_settings={"auto_publish": True, "ai_auto_reply": True, "comment_monitoring": True, "analytics_sync": True},
+            metadata_json=meta_new,
             last_synced_at=datetime.now(timezone.utc),
             last_error=None,
         )

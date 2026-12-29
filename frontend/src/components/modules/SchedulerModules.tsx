@@ -42,8 +42,13 @@ export function PostSchedulerModule({
       .then(([p, a]) => {
         setPosts(p);
         setAccounts(a);
-        if (a[0] && !form.social_account_id) {
-          setForm((prev) => ({ ...prev, social_account_id: String(a[0].id) }));
+        if (a.length > 0 && !form.social_account_id) {
+          const preferred =
+            a.find((x: any) => x.is_primary && x.status === "connected") ||
+            a.find((x: any) => x.is_primary) ||
+            a.find((x: any) => x.status === "connected") ||
+            a[0];
+          setForm((prev) => ({ ...prev, social_account_id: String(preferred.id) }));
         }
       })
       .catch((e) => notify(e.message, "error"))

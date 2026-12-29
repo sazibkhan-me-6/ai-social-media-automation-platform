@@ -2,17 +2,22 @@
 
 import React, { useEffect, useState } from "react";
 import {
+  ArrowRight,
+  CalendarClock,
   CheckCircle2,
   ExternalLink,
   Globe,
   KeyRound,
   LogIn,
+  MessageSquare,
   Monitor,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
+  Star,
 } from "lucide-react";
 import { apiRequest } from "@/lib/api";
-import { AlertBanner, LoadingSpinner, StatusBadge } from "@/components/ui";
+import { AlertBanner, LoadingSpinner, Modal, StatusBadge } from "@/components/ui";
 
 const PORTAL_PLATFORMS = [
   {
@@ -116,6 +121,23 @@ export function SocialLoginPortalModule({
   const [oauthBusy, setOauthBusy] = useState<string | null>(null);
   const [isDesktop, setIsDesktop] = useState(false);
 
+  // Grant Account Access Modal state (opens automatically when Login Portal is launched)
+  const [accessModalPlatform, setAccessModalPlatform] = useState<any>(null);
+  const [accessGrantedAccount, setAccessGrantedAccount] = useState<any>(null);
+  const [granting, setGranting] = useState(false);
+  const [accessForm, setAccessForm] = useState({
+    account_name: "",
+    account_handle: "",
+    platform_account_id: "",
+    access_token: "",
+    phone_number_id: "",
+    auto_publish: true,
+    ai_auto_reply: true,
+    comment_monitoring: true,
+    analytics_sync: true,
+    set_as_primary: true,
+  });
+
   useEffect(() => {
     if (typeof window !== "undefined" && (window as any).electronAPI?.isDesktop) {
       setIsDesktop(true);
@@ -151,10 +173,13 @@ export function SocialLoginPortalModule({
       if (event.data && event.data.type === "sma-oauth-complete") {
         setOauthBusy(null);
         if (event.data.success) {
-          notify(event.data.message || "Platform connected via OAuth!", "success");
+          notify(event.data.message || "Platform access granted via OAuth!", "success");
+          if (event.data.account) {
+            setAccessGrantedAccount(event.data.account);
+          }
           load();
         } else {
-          notify(event.data.message || "OAuth login failed.", "error");
+          notify(event.data.message || "OAuth authorization failed.", "error");
         }
       }
     };
@@ -162,36 +187,63 @@ export function SocialLoginPortalModule({
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
-  const openWebPortal = async (platformKey: string, url: string) => {
+  const openPortalAndAccess = async (portalItem: (typeof PORTAL_PLATFORMS)[number], openWindow = true) => {
+    setAccessGrantedAccount(null);
+    setAccessForm({
+      account_name: "",
+      account_handle: "",
+      platform_account_id: "",
+      access_token: "",
+      phone_number_id: "",
+      auto_publish: true,
+      ai_auto_reply: true,
+      comment_monitoring: true,
+      analytics_sync: true,
+      set_as_primary: true,
+    });
+    setAccessModalPlatform(portalItem);
+
+    if (!openWindow) return;
+
     const electronAPI = (window as any).electronAPI;
     if (electronAPI?.openPlatformPortal) {
       try {
-        await electronAPI.openPlatformPortal(platformKey, url, targetClientId);
-        notify(`Opened isolated ${platformKey.toUpperCase()} desktop portal for Workspace #${targetClientId}.`, "success");
+        await electronAPI.openPlatformPortal(portalItem.key, portalItem.loginUrl, targetClientId);
+        notify(`Opened ${portalItem.name} Login Portal. After logging in, click 'Grant Account Access' below to use it across the software.`, "success");
         return;
       } catch (err: any) {
         notify(err.message || "Could not open desktop portal window.", "error");
       }
     }
+
     const width = 1120;
     const height = 780;
     const left = window.screenX + (window.outerWidth - width) / 2;
     const top = window.screenY + (window.outerHeight - height) / 2;
     const popup = window.open(
-      url,
-      `portal_${targetClientId}_${platformKey}`,
+      portalItem.loginUrl,
+      `portal_${targetClientId}_${portalItem.key}`,
       `width=${width},height=${height},left=${left},top=${top}`
     );
     if (!popup) {
-      notify("Popup blocked by browser. Please allow popups to open the Social Login Portal.", "error");
+      notify("Popup blocked by browser. Allow popups or use the Grant Access panel below.", "error");
     }
+  };
+
+  const openBusinessUrl = async (platformKey: string, url: string) => {
+    const electronAPI = (window as any).electronAPI;
+    if (electronAPI?.openPlatformPortal) {
+      await electronAPI.openPlatformPortal(`${platformKey}_studio`, url, targetClientId);
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
   };
 
   const handleOAuthConnect = async (platformKey: string) => {
     const spec = platformsInfo.find((p) => p.key === platformKey);
     if (spec && spec.auth_type !== "oauth2") {
-      onNavigate("accounts");
-      notify(`Use 'Telegram / WhatsApp API Login' in Social Account Manager to verify and connect ${spec.name}.`, "success");
+      const portalItem = PORTAL_PLATFORMS.find((x) => x.key === platformKey);
+      if (portalItem) openPortalAndAccess(portalItem, false);
       return;
     }
     try {
@@ -224,11 +276,63 @@ export function SocialLoginPortalModule({
     } catch (err: any) {
       setOauthBusy(null);
       notify(err.message, "error");
-      if (err.message?.toLowerCase().includes("not configured")) {
-        onNavigate("integrations");
-      }
     }
   };
+
+  const handleGrantPortalAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accessModalPlatform) return;
+    setGranting(true);
+    try {
+      const created = await apiRequest("/social-accounts/portal-access", {
+        method: "POST",
+        body: JSON.stringify({
+          client_id: targetClientId,
+          platform: accessModalPlatform.key,
+          account_name: accessForm.account_name,
+          account_handle: accessForm.account_handle || undefined,
+          platform_account_id: accessForm.platform_account_id || undefined,
+          access_token: accessForm.access_token || undefined,
+          phone_number_id: accessForm.phone_number_id || undefined,
+          auto_publish: accessForm.auto_publish,
+          ai_auto_reply: accessForm.ai_auto_reply,
+          comment_monitoring: accessForm.comment_monitoring,
+          analytics_sync: accessForm.analytics_sync,
+          set_as_primary: accessForm.set_as_primary,
+        }),
+      });
+      setAccessGrantedAccount(created);
+      notify(`Account access granted for ${created.account_name}! Ready to use across all modules.`, "success");
+      load();
+    } catch (err: any) {
+      notify(err.message, "error");
+    } finally {
+      setGranting(false);
+    }
+  };
+
+  const handleSetPrimary = async (acc: any) => {
+    try {
+      await apiRequest(`/social-accounts/${acc.id}/grant-access`, {
+        method: "POST",
+        body: JSON.stringify({
+          auto_publish: true,
+          ai_auto_reply: true,
+          comment_monitoring: true,
+          analytics_sync: true,
+          set_as_primary: true,
+        }),
+      });
+      notify(`${acc.account_name} is now the active primary account for ${acc.platform_name}.`, "success");
+      load();
+    } catch (err: any) {
+      notify(err.message, "error");
+    }
+  };
+
+  const modalSpec = accessModalPlatform
+    ? platformsInfo.find((p) => p.key === accessModalPlatform.key)
+    : null;
 
   return (
     <div className="space-y-6">
@@ -236,7 +340,7 @@ export function SocialLoginPortalModule({
         <div>
           <h1 className="text-2xl font-bold">Social Media Login Portal</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Centralized login hub for all 9 social media platforms — launch official login portals or connect via OAuth 2.0 for automation.
+            Open any platform login portal, grant account access to the software, and use that active account across Publishing, AI Inbox, Comments, Campaigns & Analytics.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -251,7 +355,7 @@ export function SocialLoginPortalModule({
             ))}
           </select>
           <button className="btn-secondary text-xs" onClick={load}>
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh Status
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
           </button>
         </div>
       </div>
@@ -260,8 +364,8 @@ export function SocialLoginPortalModule({
         type="info"
         message={
           isDesktop
-            ? "Desktop Mode Active: Clicking 'Open Login Portal' launches a persistent, workspace-isolated native window inside the software so each client stays logged in separately."
-            : "Web Mode: Clicking 'Open Login Portal' opens the official platform login in a dedicated window, while 'OAuth API Connect' authorizes automated publishing, inbox, and analytics."
+            ? "Desktop Mode: Clicking 'Open Login Portal' launches a workspace-isolated native login window AND opens the 'Grant Account Access' panel so you can authorize the account for all software modules."
+            : "Clicking 'Open Login Portal' opens the official platform login AND displays the 'Grant Account Access' panel so you can authorize and activate that account across all software modules."
         }
       />
 
@@ -289,23 +393,51 @@ export function SocialLoginPortalModule({
                       <div>
                         <h3 className="text-base font-bold">{p.name}</h3>
                         <p className="text-[11px] text-slate-500">
-                          {connectedCount > 0 ? `${connectedCount} connected account(s)` : "No API account connected"}
+                          {connectedCount > 0
+                            ? `${connectedCount} active connected account(s)`
+                            : linkedAccounts.length > 0
+                            ? `${linkedAccounts.length} portal account(s) linked`
+                            : "No account access granted yet"}
                         </p>
                       </div>
                     </div>
-                    <StatusBadge status={connectedCount > 0 ? "connected" : isOAuthReady ? "ready_for_oauth" : "not_configured"} />
+                    <StatusBadge
+                      status={
+                        connectedCount > 0
+                          ? "connected"
+                          : isOAuthReady
+                          ? "ready_for_oauth"
+                          : "not_configured"
+                      }
+                    />
                   </div>
 
                   <p className="text-xs text-slate-500 dark:text-slate-400">{p.description}</p>
 
                   {linkedAccounts.length > 0 && (
-                    <div className="space-y-1 rounded-lg bg-slate-50 p-2.5 text-xs dark:bg-slate-950">
+                    <div className="space-y-1.5 rounded-lg bg-slate-50 p-2.5 text-xs dark:bg-slate-950">
                       {linkedAccounts.map((acc) => (
                         <div key={acc.id} className="flex items-center justify-between gap-2">
-                          <span className="truncate font-medium">
-                            {acc.account_name} {acc.account_handle ? `(${acc.account_handle})` : ""}
-                          </span>
-                          <StatusBadge status={acc.status} />
+                          <div className="flex items-center gap-1.5 truncate">
+                            {acc.is_primary && (
+                              <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
+                            )}
+                            <span className="truncate font-medium">
+                              {acc.account_name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!acc.is_primary && (
+                              <button
+                                type="button"
+                                onClick={() => handleSetPrimary(acc)}
+                                className="text-[10px] text-indigo-500 hover:underline"
+                              >
+                                Set Active
+                              </button>
+                            )}
+                            <StatusBadge status={acc.status} />
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -316,7 +448,7 @@ export function SocialLoginPortalModule({
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => openWebPortal(p.key, p.loginUrl)}
+                      onClick={() => openPortalAndAccess(p, true)}
                       className="btn-primary px-2.5 py-2 text-xs"
                     >
                       {isDesktop ? <Monitor className="h-3.5 w-3.5" /> : <Globe className="h-3.5 w-3.5" />}
@@ -324,30 +456,21 @@ export function SocialLoginPortalModule({
                     </button>
                     <button
                       type="button"
-                      disabled={oauthBusy === p.key}
-                      onClick={() => handleOAuthConnect(p.key)}
+                      onClick={() => openPortalAndAccess(p, false)}
                       className="btn-secondary px-2.5 py-2 text-xs"
                     >
-                      {p.authType === "oauth2" ? (
-                        <>
-                          <LogIn className="h-3.5 w-3.5 text-indigo-500" />
-                          {oauthBusy === p.key ? "Logging in..." : "OAuth Connect"}
-                        </>
-                      ) : (
-                        <>
-                          <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> API Verify
-                        </>
-                      )}
+                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                      Grant Access
                     </button>
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
                     <button
                       type="button"
-                      onClick={() => openWebPortal(`${p.key}_studio`, p.businessUrl)}
+                      onClick={() => openBusinessUrl(p.key, p.businessUrl)}
                       className="hover:text-indigo-400 inline-flex items-center gap-1"
                     >
-                      Business / Studio Portal <ExternalLink className="h-3 w-3" />
+                      Business / Studio <ExternalLink className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
@@ -364,15 +487,254 @@ export function SocialLoginPortalModule({
         </div>
       )}
 
-      <div className="card flex flex-wrap items-center justify-between gap-3 p-4 text-xs text-slate-500">
-        <div className="flex items-center gap-2">
-          <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-          <span>All OAuth tokens & API credentials are encrypted server-side with Fernet AES-128 and isolated per client workspace.</span>
-        </div>
-        <button className="text-indigo-500 font-medium hover:underline" onClick={() => onNavigate("accounts")}>
-          Manage Connected Accounts →
-        </button>
-      </div>
+      {/* Grant Account Access Modal (opens when Login Portal is launched) */}
+      <Modal
+        open={!!accessModalPlatform}
+        title={
+          accessModalPlatform
+            ? `${accessModalPlatform.name} — Grant Account Access to Software`
+            : "Grant Account Access"
+        }
+        onClose={() => setAccessModalPlatform(null)}
+      >
+        {accessModalPlatform && (
+          <div className="space-y-4">
+            {accessGrantedAccount ? (
+              <div className="space-y-4">
+                <AlertBanner
+                  type="success"
+                  message={`Access granted for "${accessGrantedAccount.account_name}" (${accessModalPlatform.name}) and set as the Active Primary Account for this workspace!`}
+                />
+                {accessGrantedAccount.status !== "connected" && (
+                  <AlertBanner
+                    type="warning"
+                    message="Note: This account is linked as your active workspace account, but live automated API publishing requires an official OAuth 2.0 login or API Access Token."
+                  />
+                )}
+                <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800 space-y-2 text-xs">
+                  <p className="font-semibold text-sm">Now use this account across the software:</p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessModalPlatform(null);
+                        onNavigate("scheduler");
+                      }}
+                      className="btn-primary py-2 text-xs"
+                    >
+                      <CalendarClock className="h-3.5 w-3.5" /> Post Scheduler <ArrowRight className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessModalPlatform(null);
+                        onNavigate("ai-generator");
+                      }}
+                      className="btn-secondary py-2 text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-indigo-500" /> AI Content
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessModalPlatform(null);
+                        onNavigate("inbox");
+                      }}
+                      className="btn-secondary py-2 text-xs"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 text-emerald-500" /> AI Inbox
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <AlertBanner
+                  type="info"
+                  message={`Step 1: Sign in inside the ${accessModalPlatform.name} Login Portal window. Step 2: Grant software access below so all automation modules (Publishing, AI Inbox, Comments, Analytics) use this account.`}
+                />
+
+                {/* Option A: Official OAuth 2.0 Full Access */}
+                {accessModalPlatform.authType === "oauth2" && (
+                  <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-semibold">
+                        Option 1 (Recommended): Official OAuth 2.0 Account Access
+                      </p>
+                      <StatusBadge status={modalSpec?.configured ? "configured" : "not_configured"} />
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Authorizes official {accessModalPlatform.name} permissions (publishing, engagement, inbox, analytics) and activates this account automatically.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={oauthBusy === accessModalPlatform.key}
+                        onClick={() => handleOAuthConnect(accessModalPlatform.key)}
+                        className="btn-primary text-xs py-2"
+                      >
+                        <LogIn className="h-3.5 w-3.5" />
+                        {oauthBusy === accessModalPlatform.key
+                          ? `Waiting for ${accessModalPlatform.name} Authorization...`
+                          : `Authorize & Grant ${accessModalPlatform.name} Access (OAuth)`}
+                      </button>
+                      {!modalSpec?.configured && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccessModalPlatform(null);
+                            onNavigate("integrations");
+                          }}
+                          className="btn-secondary text-xs py-2"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" /> Setup OAuth App Keys
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Option B: Link Portal Account & Official API Token */}
+                <form onSubmit={handleGrantPortalAccess} className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+                  <p className="text-xs font-semibold">
+                    {accessModalPlatform.authType === "oauth2"
+                      ? "Option 2: Link Logged-In Portal Account & Grant Module Permissions"
+                      : `Verify & Grant ${accessModalPlatform.name} Official API Access`}
+                  </p>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium">Account / Page Name *</label>
+                      <input
+                        className="input-field"
+                        required
+                        placeholder={`e.g. My ${accessModalPlatform.name} Business`}
+                        value={accessForm.account_name}
+                        onChange={(e) => setAccessForm({ ...accessForm, account_name: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium">Username / Handle</label>
+                      <input
+                        className="input-field"
+                        placeholder="@username"
+                        value={accessForm.account_handle}
+                        onChange={(e) => setAccessForm({ ...accessForm, account_handle: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium">
+                        {accessModalPlatform.key === "telegram"
+                          ? "Channel / Chat ID (@channel)"
+                          : "Platform Page / Account / Channel ID"}
+                      </label>
+                      <input
+                        className="input-field"
+                        placeholder="Optional or required for live API"
+                        value={accessForm.platform_account_id}
+                        onChange={(e) => setAccessForm({ ...accessForm, platform_account_id: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium">
+                        {accessModalPlatform.key === "telegram"
+                          ? "Official Bot Token *"
+                          : "Official API Access Token (Encrypted)"}
+                      </label>
+                      <input
+                        type="password"
+                        className="input-field"
+                        required={accessModalPlatform.key === "telegram" || accessModalPlatform.key === "whatsapp"}
+                        placeholder="Paste official token for live automation"
+                        value={accessForm.access_token}
+                        onChange={(e) => setAccessForm({ ...accessForm, access_token: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  {accessModalPlatform.key === "whatsapp" && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium">WhatsApp Phone Number ID *</label>
+                      <input
+                        required
+                        className="input-field"
+                        placeholder="e.g. 105928374651234"
+                        value={accessForm.phone_number_id}
+                        onChange={(e) => setAccessForm({ ...accessForm, phone_number_id: e.target.value })}
+                      />
+                    </div>
+                  )}
+
+                  <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-950">
+                    <p className="mb-2 text-[11px] font-semibold uppercase text-slate-500">
+                      Software Module Permissions to Grant
+                    </p>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={accessForm.auto_publish}
+                          onChange={(e) => setAccessForm({ ...accessForm, auto_publish: e.target.checked })}
+                        />
+                        Auto Posting & Scheduling
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={accessForm.ai_auto_reply}
+                          onChange={(e) => setAccessForm({ ...accessForm, ai_auto_reply: e.target.checked })}
+                        />
+                        AI Inbox & Messaging
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={accessForm.comment_monitoring}
+                          onChange={(e) => setAccessForm({ ...accessForm, comment_monitoring: e.target.checked })}
+                        />
+                        Comment Automation
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={accessForm.analytics_sync}
+                          onChange={(e) => setAccessForm({ ...accessForm, analytics_sync: e.target.checked })}
+                        />
+                        Analytics & Campaigns
+                      </label>
+                    </div>
+                    <label className="mt-2.5 flex items-center gap-2 border-t border-slate-200 pt-2 text-xs font-medium text-indigo-500 dark:border-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={accessForm.set_as_primary}
+                        onChange={(e) => setAccessForm({ ...accessForm, set_as_primary: e.target.checked })}
+                      />
+                      Set as Active Primary Account for all software modules
+                    </label>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      className="btn-secondary text-xs"
+                      onClick={() => openPortalAndAccess(accessModalPlatform, true)}
+                    >
+                      Re-open Login Window
+                    </button>
+                    <button type="submit" disabled={granting} className="btn-primary text-xs">
+                      <ShieldCheck className="h-4 w-4" />
+                      {granting ? "Granting Access..." : "Grant Account Access & Activate"}
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

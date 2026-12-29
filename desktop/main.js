@@ -205,6 +205,27 @@ ipcMain.handle("open-platform-portal", async (_event, { platform, url, workspace
     },
   });
 
+  portalWin.setMenu(
+    Menu.buildFromTemplate([
+      {
+        label: "Software Access",
+        submenu: [
+          {
+            label: "Grant Account Access to Software",
+            click: () => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.focus();
+              }
+            },
+          },
+          { label: "Reload Portal", accelerator: "CmdOrCtrl+R", click: () => portalWin.reload() },
+          { type: "separator" },
+          { role: "close" },
+        ],
+      },
+    ])
+  );
+
   portalWin.on("closed", () => {
     portalWindows.delete(key);
   });
