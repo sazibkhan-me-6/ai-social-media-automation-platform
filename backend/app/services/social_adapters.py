@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -247,7 +249,13 @@ def is_platform_configured(db: Session, platform: str) -> bool:
     return bool(creds.get("client_id") and creds.get("client_secret"))
 
 
-def build_oauth_authorize_url(db: Session, platform: str, state: str) -> AdapterResult:
+def build_oauth_authorize_url(
+    db: Session,
+    platform: str,
+    state: str,
+    redirect_uri_override: Optional[str] = None,
+    code_verifier: Optional[str] = None,
+) -> AdapterResult:
     spec = PLATFORM_SPECS.get(platform)
     if not spec:
         return AdapterResult(False, platform, error_code="UNSUPPORTED_PLATFORM", error_message=f"Unsupported platform: {platform}")
@@ -256,7 +264,7 @@ def build_oauth_authorize_url(db: Session, platform: str, state: str) -> Adapter
             False,
             platform,
             error_code="OAUTH_NOT_APPLICABLE",
-            error_message=f"{spec['name']} uses {spec['auth_type']} authentication rather than OAuth 2.0 redirect flow. Configure credentials directly in API Integrations or Social Account Manager.",
+            error_message=f"{spec['name']} uses {spec['auth_type']} authentication rather than OAuth 2.0 redirect flow. Use Direct API Verification in the Connect modal.",
         )
     creds = get_platform_credentials(db, platform)
     if not creds.get("client_id") or not creds.get("client_secret"):
@@ -264,12 +272,13 @@ def build_oauth_authorize_url(db: Session, platform: str, state: str) -> Adapter
             False,
             platform,
             error_code="CREDENTIALS_REQUIRED",
-            error_message=f"{spec['name']} OAuth credentials ({', '.join(spec['required_env'])}) are not configured. Add them in API Integrations or .env first.",
+            error_message=f"{spec['name']} OAuth credentials ({', '.join(spec['required_env'])}) are not configured. Configure them first.",
         )
 
+    redirect_uri = redirect_uri_override or creds["redirect_uri"]
     params: Dict[str, str] = {
         "client_id": creds["client_id"],
-        "redirect_uri": creds["redirect_uri"],
+        "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": " ".join(spec["required_scopes"]),
         "state": state,
@@ -277,7 +286,7 @@ def build_oauth_authorize_url(db: Session, platform: str, state: str) -> Adapter
     if platform == "tiktok":
         params = {
             "client_key": creds["client_id"],
-            "redirect_uri": creds["redirect_uri"],
+            "redirect_uri": redirect_uri,
             "response_type": "code",
             "scope": ",".join(spec["required_scopes"]),
             "state": state,
@@ -285,9 +294,238 @@ def build_oauth_authorize_url(db: Session, platform: str, state: str) -> Adapter
     elif platform == "youtube":
         params["access_type"] = "offline"
         params["prompt"] = "consent"
+    elif platform == "x" and code_verifier:
+        digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
+        challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        params["code_challenge"] = challenge
+        params["code_challenge_method"] = "S256"
+    elif platform in ("facebook", "instagram"):
+        params["scope"] = ",".join(spec["required_scopes"])
 
     url = f"{spec['authorize_url']}?{urllib.parse.urlencode(params)}"
-    return AdapterResult(True, platform, data={"authorize_url": url, "redirect_uri": creds["redirect_uri"]})
+    return AdapterResult(True, platform, data={"authorize_url": url, "redirect_uri": redirect_uri})
+
+
+def exchange_oauth_code_and_fetch_profile(
+    db: Session,
+    platform: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: Optional[str] = None,
+) -> AdapterResult:
+    """Exchanges an official OAuth 2.0 authorization code for tokens and fetches the connected profile."""
+    spec = PLATFORM_SPECS.get(platform)
+    if not spec or not spec.get("token_url"):
+        return AdapterResult(False, platform, error_code="OAUTH_NOT_APPLICABLE", error_message="OAuth token exchange is not applicable for this platform.")
+
+    creds = get_platform_credentials(db, platform)
+    client_id = creds.get("client_id")
+    client_secret = creds.get("client_secret")
+    if not client_id or not client_secret:
+        return AdapterResult(False, platform, error_code="CREDENTIALS_REQUIRED", error_message=f"Missing {spec['name']} OAuth app credentials.")
+
+    try:
+        with httpx.Client(timeout=25.0) as client:
+            headers: Dict[str, str] = {"Accept": "application/json"}
+            data: Dict[str, str] = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+            }
+
+            if platform in ("facebook", "instagram"):
+                resp = client.get(
+                    spec["token_url"],
+                    params={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "redirect_uri": redirect_uri,
+                        "code": code,
+                    },
+                )
+            elif platform == "tiktok":
+                data["client_key"] = client_id
+                data["client_secret"] = client_secret
+                resp = client.post(spec["token_url"], data=data, headers=headers)
+            elif platform == "x":
+                basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+                headers["Authorization"] = f"Basic {basic}"
+                data["client_id"] = client_id
+                if code_verifier:
+                    data["code_verifier"] = code_verifier
+                resp = client.post(spec["token_url"], data=data, headers=headers)
+            elif platform == "pinterest":
+                basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+                headers["Authorization"] = f"Basic {basic}"
+                resp = client.post(spec["token_url"], data=data, headers=headers)
+            else:
+                data["client_id"] = client_id
+                data["client_secret"] = client_secret
+                resp = client.post(spec["token_url"], data=data, headers=headers)
+
+            token_body = resp.json() if resp.content else {}
+            access_token = token_body.get("access_token")
+            if resp.status_code not in (200, 201) or not access_token:
+                err_msg = (
+                    token_body.get("error_description")
+                    or (token_body.get("error", {}).get("message") if isinstance(token_body.get("error"), dict) else token_body.get("error"))
+                    or f"{spec['name']} token exchange failed (HTTP {resp.status_code})"
+                )
+                return AdapterResult(False, platform, data=token_body, error_code="TOKEN_EXCHANGE_FAILED", error_message=str(err_msg))
+
+            refresh_token = token_body.get("refresh_token")
+            expires_in = token_body.get("expires_in")
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
+                if expires_in and str(expires_in).isdigit()
+                else None
+            )
+
+            # Fetch real profile metadata from the official platform API
+            account_name = f"{spec['name']} Account"
+            account_handle = None
+            platform_account_id = None
+            metadata: Dict[str, Any] = {}
+
+            if platform == "facebook":
+                me = client.get(f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/me", params={"fields": "id,name", "access_token": access_token}).json()
+                pages = client.get(f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/me/accounts", params={"access_token": access_token}).json()
+                if pages.get("data"):
+                    page = pages["data"][0]
+                    account_name = page.get("name", me.get("name", account_name))
+                    platform_account_id = str(page.get("id"))
+                    access_token = page.get("access_token", access_token)
+                    metadata["pages_count"] = len(pages["data"])
+                else:
+                    account_name = me.get("name", account_name)
+                    platform_account_id = str(me.get("id", ""))
+            elif platform == "instagram":
+                pages = client.get(
+                    f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/me/accounts",
+                    params={"fields": "id,name,instagram_business_account{id,username,name}", "access_token": access_token},
+                ).json()
+                ig = None
+                for p in pages.get("data", []):
+                    if p.get("instagram_business_account"):
+                        ig = p["instagram_business_account"]
+                        break
+                if ig:
+                    account_name = ig.get("name") or ig.get("username") or account_name
+                    account_handle = f"@{ig['username']}" if ig.get("username") else None
+                    platform_account_id = str(ig["id"])
+                else:
+                    me = client.get(f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/me", params={"fields": "id,name", "access_token": access_token}).json()
+                    account_name = me.get("name", account_name)
+                    platform_account_id = str(me.get("id", ""))
+            elif platform == "youtube":
+                ch = client.get(
+                    "https://www.googleapis.com/youtube/v3/channels",
+                    params={"part": "snippet", "mine": "true"},
+                    headers={"Authorization": f"Bearer {access_token}"},
+                ).json()
+                items = ch.get("items", [])
+                if items:
+                    account_name = items[0]["snippet"].get("title", account_name)
+                    account_handle = items[0]["snippet"].get("customUrl")
+                    platform_account_id = str(items[0]["id"])
+            elif platform == "linkedin":
+                prof = client.get("https://api.linkedin.com/v2/userinfo", headers={"Authorization": f"Bearer {access_token}"}).json()
+                if prof.get("sub"):
+                    account_name = prof.get("name", account_name)
+                    account_handle = prof.get("email")
+                    platform_account_id = f"urn:li:person:{prof['sub']}"
+            elif platform == "x":
+                me = client.get("https://api.twitter.com/2/users/me", headers={"Authorization": f"Bearer {access_token}"}).json()
+                u = me.get("data", {})
+                if u.get("id"):
+                    account_name = u.get("name", account_name)
+                    account_handle = f"@{u['username']}" if u.get("username") else None
+                    platform_account_id = str(u["id"])
+            elif platform == "pinterest":
+                me = client.get("https://api.pinterest.com/v5/user_account", headers={"Authorization": f"Bearer {access_token}"}).json()
+                if me.get("username"):
+                    account_name = me.get("business_name") or me.get("username")
+                    account_handle = f"@{me['username']}"
+                    platform_account_id = str(me.get("id") or me["username"])
+            elif platform == "tiktok":
+                me = client.get(
+                    "https://open.tiktokapis.com/v2/user/info/",
+                    params={"fields": "open_id,display_name,username"},
+                    headers={"Authorization": f"Bearer {access_token}"},
+                ).json()
+                u = me.get("data", {}).get("user", {})
+                if u.get("open_id"):
+                    account_name = u.get("display_name", account_name)
+                    account_handle = f"@{u['username']}" if u.get("username") else None
+                    platform_account_id = str(u["open_id"])
+
+            return AdapterResult(
+                True,
+                platform,
+                data={
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "token_expires_at": expires_at,
+                    "account_name": account_name,
+                    "account_handle": account_handle,
+                    "platform_account_id": platform_account_id,
+                    "metadata": metadata,
+                },
+            )
+    except httpx.HTTPError as exc:
+        return AdapterResult(False, platform, error_code="NETWORK_ERROR", error_message=f"Network error during {spec['name']} OAuth: {exc}")
+
+
+def verify_direct_platform_token(
+    platform: str,
+    access_token: str,
+    platform_account_id: Optional[str] = None,
+    phone_number_id: Optional[str] = None,
+) -> AdapterResult:
+    """Verifies Telegram Bot Token or WhatsApp Cloud API token live against official APIs."""
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            if platform == "telegram":
+                r = client.get(f"https://api.telegram.org/bot{access_token}/getMe")
+                body = r.json()
+                if r.status_code == 200 and body.get("ok"):
+                    bot = body["result"]
+                    return AdapterResult(
+                        True,
+                        platform,
+                        data={
+                            "account_name": bot.get("first_name", "Telegram Bot"),
+                            "account_handle": f"@{bot['username']}" if bot.get("username") else None,
+                            "platform_account_id": platform_account_id or (f"@{bot['username']}" if bot.get("username") else str(bot.get("id"))),
+                        },
+                    )
+                return AdapterResult(False, platform, error_code="INVALID_TOKEN", error_message=body.get("description", "Invalid Telegram Bot Token."))
+
+            if platform == "whatsapp":
+                if not phone_number_id:
+                    return AdapterResult(False, platform, error_code="MISSING_PHONE_ID", error_message="WhatsApp Phone Number ID is required to verify credentials.")
+                r = client.get(
+                    f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/{phone_number_id}",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                body = r.json()
+                if r.status_code == 200 and body.get("id"):
+                    return AdapterResult(
+                        True,
+                        platform,
+                        data={
+                            "account_name": body.get("verified_name") or body.get("display_phone_number") or "WhatsApp Business",
+                            "account_handle": body.get("display_phone_number"),
+                            "platform_account_id": platform_account_id or str(body["id"]),
+                            "metadata": {"phone_number_id": phone_number_id, "display_phone_number": body.get("display_phone_number")},
+                        },
+                    )
+                err = body.get("error", {}).get("message", f"WhatsApp verification failed (HTTP {r.status_code})")
+                return AdapterResult(False, platform, error_code="INVALID_TOKEN", error_message=err)
+
+            return AdapterResult(False, platform, error_code="UNSUPPORTED", error_message=f"Direct token verification is for Telegram and WhatsApp; use OAuth 2.0 login for {platform}.")
+    except httpx.HTTPError as exc:
+        return AdapterResult(False, platform, error_code="NETWORK_ERROR", error_message=str(exc))
 
 
 def validate_post_for_platform(platform: str, caption: str, media_urls: List[str], post_format: str = "post") -> Optional[str]:

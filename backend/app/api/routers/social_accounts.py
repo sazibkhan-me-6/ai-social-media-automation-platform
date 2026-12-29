@@ -1,22 +1,27 @@
 from __future__ import annotations
 
+import html
+import json
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import enforce_client_access, get_current_user, log_audit
 from app.core.database import get_db
-from app.core.security import encrypt_secret
+from app.core.security import create_access_token, decode_access_token, encrypt_secret
 from app.models import Client, SocialAccount, User
 from app.services.social_adapters import (
     PLATFORM_SPECS,
     SUPPORTED_PLATFORMS,
     build_oauth_authorize_url,
+    exchange_oauth_code_and_fetch_profile,
     is_platform_configured,
+    verify_direct_platform_token,
 )
 
 router = APIRouter(prefix="/social-accounts", tags=["Social Account Manager"])
@@ -34,6 +39,15 @@ class SocialAccountCreate(BaseModel):
     permissions: List[str] = []
     automation_settings: Dict[str, Any] = {}
     metadata_json: Dict[str, Any] = {}
+
+
+class DirectVerifyConnectRequest(BaseModel):
+    client_id: int
+    platform: str  # telegram or whatsapp
+    access_token: str
+    platform_account_id: Optional[str] = None
+    phone_number_id: Optional[str] = None
+    account_name: Optional[str] = None
 
 
 class SocialAccountUpdate(BaseModel):
@@ -153,32 +167,230 @@ def create_social_account(
     return _serialize_account(account)
 
 
+@router.post("/verify-connect", status_code=201)
+def verify_and_connect_direct_account(
+    payload: DirectVerifyConnectRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Live-verifies Telegram Bot Token or WhatsApp Cloud API credentials and connects the account."""
+    enforce_client_access(current_user, payload.client_id)
+    platform = payload.platform.lower().strip()
+    if platform not in ("telegram", "whatsapp"):
+        raise HTTPException(status_code=400, detail="Direct API verification is only for Telegram and WhatsApp. Use OAuth 2.0 login for other platforms.")
+    if not db.query(Client).filter(Client.id == payload.client_id).first():
+        raise HTTPException(status_code=404, detail="Client not found.")
+
+    verify_res = verify_direct_platform_token(
+        platform=platform,
+        access_token=payload.access_token.strip(),
+        platform_account_id=payload.platform_account_id,
+        phone_number_id=payload.phone_number_id,
+    )
+    if not verify_res.success:
+        raise HTTPException(status_code=400, detail=verify_res.error_message)
+
+    info = verify_res.data
+    spec = PLATFORM_SPECS[platform]
+    account = SocialAccount(
+        client_id=payload.client_id,
+        platform=platform,
+        account_name=payload.account_name or info.get("account_name") or spec["name"],
+        account_handle=info.get("account_handle"),
+        platform_account_id=info.get("platform_account_id") or payload.platform_account_id,
+        auth_type=spec["auth_type"],
+        status="connected",
+        encrypted_access_token=encrypt_secret(payload.access_token.strip()),
+        permissions=spec["required_scopes"],
+        automation_settings={"auto_publish": True, "ai_auto_reply": True, "comment_monitoring": False},
+        metadata_json=info.get("metadata", {}),
+        last_synced_at=datetime.now(timezone.utc),
+        last_error=None,
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    log_audit(db, current_user, "verify_connect_social_account", "social_account", account.id, client_id=account.client_id, details={"platform": platform})
+    db.commit()
+    return _serialize_account(account)
+
+
 @router.get("/oauth/authorize/{platform}")
 def get_oauth_url(
     platform: str,
+    request: Request,
     client_id: int = Query(...),
+    account_id: Optional[int] = Query(default=None),
+    frontend_origin: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     enforce_client_access(current_user, client_id)
-    state = f"{client_id}:{secrets.token_urlsafe(16)}"
-    res = build_oauth_authorize_url(db, platform.lower(), state)
+    plat = platform.lower().strip()
+    base_url = str(request.base_url).rstrip("/")
+    redirect_uri = f"{base_url}/api/v1/social-accounts/oauth/callback/{plat}"
+    code_verifier = secrets.token_urlsafe(48) if plat == "x" else None
+
+    state_token = create_access_token(
+        {
+            "purpose": "oauth_connect",
+            "client_id": client_id,
+            "user_id": current_user.id,
+            "platform": plat,
+            "account_id": account_id,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+            "frontend_origin": frontend_origin or "",
+            "nonce": secrets.token_urlsafe(8),
+        },
+        expires_delta=timedelta(minutes=15),
+    )
+
+    res = build_oauth_authorize_url(
+        db,
+        plat,
+        state=state_token,
+        redirect_uri_override=redirect_uri,
+        code_verifier=code_verifier,
+    )
     if not res.success:
         raise HTTPException(status_code=400, detail=res.error_message)
     return res.data
 
 
-@router.get("/oauth/callback/{platform}")
-def oauth_callback(platform: str, code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None):
+def _oauth_result_html(success: bool, platform: str, message: str, account: Optional[Dict[str, Any]] = None) -> HTMLResponse:
+    payload = json.dumps({"type": "sma-oauth-complete", "success": success, "platform": platform, "message": message, "account": account})
+    safe_msg = html.escape(message)
+    safe_plat = html.escape(PLATFORM_SPECS.get(platform, {}).get("name", platform.title()))
+    badge_color = "#10b981" if success else "#f43f5e"
+    title = f"{safe_plat} Connected!" if success else f"{safe_plat} Connection Failed"
+    body = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{title}</title>
+<style>
+  body {{ margin:0; font-family:system-ui,-apple-system,sans-serif; background:#020617; color:#f8fafc; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
+  .card {{ max-width:440px; padding:28px; border-radius:14px; background:#0f172a; border:1px solid #1e293b; text-align:center; }}
+  .dot {{ width:48px; height:48px; border-radius:99px; background:{badge_color}; margin:0 auto 14px; display:flex; align-items:center; justify-content:center; font-size:24px; color:white; }}
+  h2 {{ margin:0 0 8px; font-size:18px; }}
+  p {{ margin:0 0 18px; font-size:13px; color:#94a3b8; line-height:1.5; }}
+  button {{ background:#4f46e5; color:white; border:0; padding:10px 18px; border-radius:8px; cursor:pointer; font-weight:600; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="dot">{"✓" if success else "!"}</div>
+    <h2>{title}</h2>
+    <p>{safe_msg}</p>
+    <button onclick="window.close()">Close Window</button>
+  </div>
+  <script>
+    (function() {{
+      var data = {payload};
+      if (window.opener) {{
+        try {{ window.opener.postMessage(data, "*"); }} catch (e) {{}}
+        setTimeout(function() {{ window.close(); }}, {1200 if success else 4500});
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=body, status_code=200 if success else 400)
+
+
+@router.get("/oauth/callback/{platform}", response_class=HTMLResponse)
+def oauth_callback(
+    platform: str,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    plat = platform.lower().strip()
     if error:
-        return {"status": "error", "platform": platform, "error": error}
-    return {
-        "status": "received",
-        "platform": platform,
-        "code_received": bool(code),
-        "state": state,
-        "message": "Authorization code received. Complete token exchange with your configured OAuth client credentials.",
-    }
+        return _oauth_result_html(False, plat, error_description or error)
+    if not code or not state:
+        return _oauth_result_html(False, plat, "Missing OAuth authorization code or state parameter.")
+
+    state_data = decode_access_token(state)
+    if not state_data or state_data.get("purpose") != "oauth_connect" or state_data.get("platform") != plat:
+        return _oauth_result_html(False, plat, "Invalid or expired OAuth state token. Please try connecting again.")
+
+    client_id = int(state_data["client_id"])
+    user_id = state_data.get("user_id")
+    account_id = state_data.get("account_id")
+    redirect_uri = state_data.get("redirect_uri", "")
+    code_verifier = state_data.get("code_verifier")
+
+    ex = exchange_oauth_code_and_fetch_profile(
+        db=db,
+        platform=plat,
+        code=code,
+        redirect_uri=redirect_uri,
+        code_verifier=code_verifier,
+    )
+    if not ex.success:
+        return _oauth_result_html(False, plat, ex.error_message or "Failed to exchange OAuth token.")
+
+    info = ex.data
+    spec = PLATFORM_SPECS[plat]
+    account: Optional[SocialAccount] = None
+    if account_id:
+        account = db.query(SocialAccount).filter(SocialAccount.id == int(account_id), SocialAccount.client_id == client_id).first()
+    if not account and info.get("platform_account_id"):
+        account = (
+            db.query(SocialAccount)
+            .filter(
+                SocialAccount.client_id == client_id,
+                SocialAccount.platform == plat,
+                SocialAccount.platform_account_id == info["platform_account_id"],
+            )
+            .first()
+        )
+
+    if account:
+        account.account_name = info.get("account_name") or account.account_name
+        account.account_handle = info.get("account_handle") or account.account_handle
+        account.platform_account_id = info.get("platform_account_id") or account.platform_account_id
+        account.status = "connected"
+        account.encrypted_access_token = encrypt_secret(info["access_token"])
+        if info.get("refresh_token"):
+            account.encrypted_refresh_token = encrypt_secret(info["refresh_token"])
+        account.token_expires_at = info.get("token_expires_at")
+        account.last_synced_at = datetime.now(timezone.utc)
+        account.last_error = None
+    else:
+        account = SocialAccount(
+            client_id=client_id,
+            platform=plat,
+            account_name=info.get("account_name") or f"{spec['name']} Account",
+            account_handle=info.get("account_handle"),
+            platform_account_id=info.get("platform_account_id"),
+            auth_type="oauth2",
+            status="connected",
+            encrypted_access_token=encrypt_secret(info["access_token"]),
+            encrypted_refresh_token=encrypt_secret(info["refresh_token"]) if info.get("refresh_token") else None,
+            token_expires_at=info.get("token_expires_at"),
+            permissions=spec["required_scopes"],
+            automation_settings={"auto_publish": True, "ai_auto_reply": False, "comment_monitoring": False},
+            metadata_json=info.get("metadata", {}),
+            last_synced_at=datetime.now(timezone.utc),
+            last_error=None,
+        )
+        db.add(account)
+
+    db.commit()
+    db.refresh(account)
+    user = db.query(User).filter(User.id == user_id).first() if user_id else None
+    log_audit(db, user, "oauth_connect_social_account", "social_account", account.id, client_id=client_id, details={"platform": plat})
+    db.commit()
+
+    return _oauth_result_html(
+        True,
+        plat,
+        f"Successfully connected {account.account_name}. You can now close this window.",
+        account=_serialize_account(account),
+    )
 
 
 @router.patch("/{account_id}")
