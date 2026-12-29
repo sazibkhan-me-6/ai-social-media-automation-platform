@@ -64,7 +64,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "text_model": "gemini-2.0-flash",
+        "text_model": "gemini-2.5-flash",
         "image_model": "dall-e-3",
     },
     "anthropic": {
@@ -304,7 +304,7 @@ def verify_and_connect_ai_provider(
     base_url = (payload.custom_base_url or defaults["base_url"]).rstrip("/")
     text_model = payload.text_model or defaults["text_model"]
 
-    # Live-verify against provider's /models endpoint
+    # Live-verify against provider's /models endpoint & auto-pick latest live Gemini model if available
     try:
         with httpx.Client(timeout=15.0) as client:
             headers = {"Authorization": f"Bearer {key}"}
@@ -320,6 +320,22 @@ def verify_and_connect_ai_provider(
                 except Exception:
                     pass
                 raise HTTPException(status_code=400, detail=detail)
+
+            if prov == "gemini" and not payload.text_model:
+                try:
+                    models_data = r.json().get("data", [])
+                    ids = [str(m.get("id", "")).replace("models/", "") for m in models_data if isinstance(m, dict)]
+                    preferred = [
+                        m for m in ids
+                        if "flash" in m and "gemini" in m and "2.0" not in m and "1.5" not in m and "image" not in m and "tts" not in m
+                    ]
+                    if preferred:
+                        preferred.sort(reverse=True)
+                        text_model = preferred[0]
+                    elif "gemini-2.5-flash" in ids:
+                        text_model = "gemini-2.5-flash"
+                except Exception:
+                    pass
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Could not reach {prov} API: {exc}")
 

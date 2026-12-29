@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+import httpx
 from openai import OpenAI
 from sqlalchemy.orm import Session
 
@@ -111,6 +113,40 @@ class AIBrainService:
         db.add(log)
         db.commit()
 
+    def _discover_live_gemini_model(self, api_key: str, base_url: Optional[str]) -> Optional[str]:
+        url = (base_url or "https://generativelanguage.googleapis.com/v1beta/openai/").rstrip("/")
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.get(f"{url}/models", headers={"Authorization": f"Bearer {api_key}"})
+                if r.status_code == 200:
+                    models_data = r.json().get("data", [])
+                    ids = [str(m.get("id", "")).replace("models/", "") for m in models_data if isinstance(m, dict)]
+                    preferred = [
+                        m for m in ids
+                        if "flash" in m and "gemini" in m and "2.0" not in m and "1.5" not in m and "image" not in m and "tts" not in m
+                    ]
+                    if preferred:
+                        preferred.sort(reverse=True)
+                        return preferred[0]
+                    for m in ids:
+                        if "gemini" in m and "flash" in m:
+                            return m
+        except Exception:
+            pass
+        return "gemini-2.5-flash"
+
+    def _extract_json(self, text: str) -> Dict[str, Any]:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            match = re.search(r"\{[\s\S]*\}", text)
+            if match:
+                try:
+                    return json.loads(match.group(0))
+                except json.JSONDecodeError:
+                    pass
+            return {"raw": text}
+
     def chat_completion(
         self,
         db: Session,
@@ -124,7 +160,7 @@ class AIBrainService:
         if not cfg["configured"]:
             msg = (
                 f"AI provider '{cfg['provider']}' is not configured. "
-                "Please add your OpenAI (or compatible) API key in AI Brain Settings or .env to run live AI generation."
+                "Please connect your AI provider in the AI Login Portal or AI Brain Settings to run live AI generation."
             )
             self._log_usage(db, client_id, cfg["provider"], cfg["text_model"], task_type, status="unconfigured", error_message=msg)
             return AIResponse(success=False, provider=cfg["provider"], model=cfg["text_model"], error=msg)
@@ -136,50 +172,86 @@ class AIBrainService:
             sys_parts.append(extra_system)
         system_message = "\n\n".join(sys_parts)
 
+        model_to_use = cfg["text_model"]
+        # Auto-upgrade retired gemini-2.0-flash before calling
+        if cfg["provider"] == "gemini" and "2.0" in model_to_use:
+            model_to_use = self._discover_live_gemini_model(cfg["api_key"], cfg["base_url"]) or "gemini-2.5-flash"
+
         try:
             client_kwargs: Dict[str, Any] = {"api_key": cfg["api_key"]}
             if cfg["base_url"]:
                 client_kwargs["base_url"] = cfg["base_url"]
             client = OpenAI(**client_kwargs)
 
-            req_kwargs: Dict[str, Any] = {
-                "model": cfg["text_model"],
-                "messages": [
-                    {"role": "system", "content": system_message},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": cfg["temperature"],
-                "max_tokens": cfg["max_tokens"],
-            }
-            if json_mode:
-                req_kwargs["response_format"] = {"type": "json_object"}
+            def _call(model_name: str, use_json_format: bool):
+                req_kwargs: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_message},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": cfg["temperature"],
+                    "max_tokens": cfg["max_tokens"],
+                }
+                if use_json_format:
+                    req_kwargs["response_format"] = {"type": "json_object"}
+                return client.chat.completions.create(**req_kwargs)
 
-            completion = client.chat.completions.create(**req_kwargs)
+            try:
+                completion = _call(model_to_use, json_mode)
+            except Exception as first_exc:
+                err_txt = str(first_exc)
+                # Auto-heal retired/not-found Gemini models by discovering live model list
+                if cfg["provider"] == "gemini" and ("404" in err_txt or "NOT_FOUND" in err_txt or "no longer available" in err_txt):
+                    # Check if Google suggested a specific replacement model in the error message
+                    suggested = [
+                        m for m in re.findall(r"models/(gemini-[a-zA-Z0-9.\-]+)", err_txt)
+                        if m != model_to_use and "2.0" not in m
+                    ]
+                    fallback_model = (
+                        suggested[0]
+                        if suggested
+                        else self._discover_live_gemini_model(cfg["api_key"], cfg["base_url"])
+                    )
+                    if fallback_model and fallback_model != model_to_use:
+                        model_to_use = fallback_model
+                        completion = _call(model_to_use, json_mode)
+                        # Persist healed model in DB so future calls succeed immediately
+                        saved_cfg = (
+                            db.query(AIBrainConfig).filter(AIBrainConfig.client_id == client_id).first()
+                            if client_id is not None
+                            else db.query(AIBrainConfig).filter(AIBrainConfig.client_id.is_(None)).first()
+                        )
+                        if saved_cfg:
+                            saved_cfg.text_model = model_to_use
+                            db.commit()
+                    else:
+                        raise
+                elif json_mode and ("response_format" in err_txt.lower() or "json_object" in err_txt.lower()):
+                    completion = _call(model_to_use, False)
+                else:
+                    raise
+
             content = completion.choices[0].message.content or ""
             usage = completion.usage
             p_tok = usage.prompt_tokens if usage else 0
             c_tok = usage.completion_tokens if usage else 0
 
-            self._log_usage(db, client_id, cfg["provider"], cfg["text_model"], task_type, p_tok, c_tok, status="success")
-            structured: Dict[str, Any] = {}
-            if json_mode:
-                try:
-                    structured = json.loads(content)
-                except json.JSONDecodeError:
-                    structured = {"raw": content}
+            self._log_usage(db, client_id, cfg["provider"], model_to_use, task_type, p_tok, c_tok, status="success")
+            structured: Dict[str, Any] = self._extract_json(content) if json_mode else {}
 
             return AIResponse(
                 success=True,
                 content=content,
                 structured=structured,
                 provider=cfg["provider"],
-                model=cfg["text_model"],
+                model=model_to_use,
                 total_tokens=p_tok + c_tok,
             )
         except Exception as exc:
             err_str = str(exc)
-            self._log_usage(db, client_id, cfg["provider"], cfg["text_model"], task_type, status="error", error_message=err_str)
-            return AIResponse(success=False, provider=cfg["provider"], model=cfg["text_model"], error=err_str)
+            self._log_usage(db, client_id, cfg["provider"], model_to_use, task_type, status="error", error_message=err_str)
+            return AIResponse(success=False, provider=cfg["provider"], model=model_to_use, error=err_str)
 
     def generate_image(
         self,

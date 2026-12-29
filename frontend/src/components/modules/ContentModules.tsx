@@ -40,10 +40,10 @@ const AI_PORTAL_PROVIDERS = [
   {
     key: "gemini",
     name: "Google Gemini (AI Studio)",
-    subtitle: "Google Gemini 2.0 Flash via OpenAI-compatible API",
+    subtitle: "Google Gemini Flash (auto-detects latest live model)",
     portalUrl: "https://aistudio.google.com/apikey",
     supportsOAuth: false,
-    defaultModel: "gemini-2.0-flash",
+    defaultModel: "",
   },
   {
     key: "anthropic",
