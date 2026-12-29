@@ -9,6 +9,7 @@ import {
   CalendarClock,
   Cpu,
   FileStack,
+  Globe,
   History,
   LayoutDashboard,
   LogOut,
@@ -32,6 +33,7 @@ import {
 import { apiRequest, clearToken, getToken, setToken } from "@/lib/api";
 import { DashboardModule } from "@/components/modules/DashboardModule";
 import { SocialAccountsModule } from "@/components/modules/SocialAccountsModule";
+import { SocialLoginPortalModule } from "@/components/modules/SocialLoginPortalModule";
 import { AIContentGeneratorModule, ContentLibraryModule } from "@/components/modules/ContentModules";
 import { PostSchedulerModule, PublishingHistoryModule } from "@/components/modules/SchedulerModules";
 import { AIInboxModule, CommentManagerModule } from "@/components/modules/InboxModules";
@@ -49,6 +51,7 @@ import {
 const NAV_ITEMS = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "accounts", label: "Social Account Manager", icon: Share2 },
+  { id: "login-portal", label: "Social Login Portal", icon: Globe },
   { id: "ai-generator", label: "AI Content Generator", icon: Sparkles },
   { id: "content-library", label: "Content Library", icon: FileStack },
   { id: "scheduler", label: "Post Scheduler", icon: CalendarClock },
@@ -199,6 +202,15 @@ export function AppShell() {
         return <DashboardModule clientId={selectedClientId} onNavigate={setActiveTab} />;
       case "accounts":
         return <SocialAccountsModule clientId={selectedClientId} clients={clients} notify={notify} />;
+      case "login-portal":
+        return (
+          <SocialLoginPortalModule
+            clientId={selectedClientId}
+            clients={clients}
+            onNavigate={setActiveTab}
+            notify={notify}
+          />
+        );
       case "ai-generator":
         return <AIContentGeneratorModule clientId={selectedClientId} clients={clients} notify={notify} />;
       case "content-library":
@@ -333,6 +345,13 @@ export function AppShell() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => setActiveTab("login-portal")}
+              className="btn-secondary hidden py-1.5 px-3 text-xs sm:inline-flex"
+              title="Open Social Media Login Portal"
+            >
+              <Globe className="h-3.5 w-3.5 text-indigo-500" /> Social Login Portal
+            </button>
             <button
               onClick={() => setActiveTab("notifications")}
               className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"

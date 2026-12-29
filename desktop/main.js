@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, shell, dialog } = require("electron");
+const { app, BrowserWindow, Menu, shell, dialog, ipcMain } = require("electron");
 const path = require("path");
 const http = require("http");
 const { spawn } = require("child_process");
@@ -182,6 +182,37 @@ function cleanupProcesses() {
     try { frontendProc.kill(); } catch (_) {}
   }
 }
+
+const portalWindows = new Map();
+
+ipcMain.handle("open-platform-portal", async (_event, { platform, url, workspaceId }) => {
+  const key = `${workspaceId || "default"}_${platform}`;
+  const existing = portalWindows.get(key);
+  if (existing && !existing.isDestroyed()) {
+    existing.focus();
+    return { opened: true, reused: true };
+  }
+
+  const portalWin = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    title: `${String(platform).toUpperCase()} — Social Login Portal (Workspace #${workspaceId || "All"})`,
+    backgroundColor: "#020617",
+    webPreferences: {
+      partition: `persist:portal_${key}`,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  portalWin.on("closed", () => {
+    portalWindows.delete(key);
+  });
+
+  portalWindows.set(key, portalWin);
+  await portalWin.loadURL(url);
+  return { opened: true, reused: false };
+});
 
 app.whenReady().then(createWindows);
 
