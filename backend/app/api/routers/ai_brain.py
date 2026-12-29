@@ -24,7 +24,7 @@ from app.core.security import (
     mask_secret,
 )
 from app.models import AIBrainConfig, AIUsageLog, User
-from app.services.ai_brain import ai_brain
+from app.services.ai_brain import ai_brain, pick_best_gemini_models
 
 router = APIRouter(prefix="/ai-brain", tags=["AI Brain Settings"])
 
@@ -324,18 +324,10 @@ def verify_and_connect_ai_provider(
             if prov == "gemini" and not payload.text_model:
                 try:
                     models_data = r.json().get("data", [])
-                    ids = [str(m.get("id", "")).replace("models/", "") for m in models_data if isinstance(m, dict)]
-                    preferred = [
-                        m for m in ids
-                        if "flash" in m and "gemini" in m and "2.0" not in m and "1.5" not in m and "image" not in m and "tts" not in m
-                    ]
-                    if preferred:
-                        preferred.sort(reverse=True)
-                        text_model = preferred[0]
-                    elif "gemini-2.5-flash" in ids:
-                        text_model = "gemini-2.5-flash"
+                    ids = [str(m.get("id", "")) for m in models_data if isinstance(m, dict)]
+                    text_model = pick_best_gemini_models(ids)[0]
                 except Exception:
-                    pass
+                    text_model = "gemini-2.5-flash"
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Could not reach {prov} API: {exc}")
 
